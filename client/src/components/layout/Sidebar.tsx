@@ -113,6 +113,22 @@ export default function Sidebar() {
         )}
       </nav>
 
+      {/* Settings link */}
+      <div className="px-3 pb-1">
+        <Link href="/settings">
+          <a className={cn(
+            'flex items-center gap-2.5 px-2 py-2 rounded-lg text-sm transition-colors',
+            location === '/settings'
+              ? 'bg-blue-600 text-white'
+              : 'text-slate-400 hover:text-white hover:bg-slate-800'
+          )}>
+            <Settings className="w-4 h-4 flex-shrink-0" />
+            <span className="truncate">Settings</span>
+            {location === '/settings' && <ChevronRight className="w-3 h-3 ml-auto flex-shrink-0" />}
+          </a>
+        </Link>
+      </div>
+
       {/* User info */}
       <div className="px-4 py-3 border-t border-slate-700/50">
         <div className="flex items-center gap-2">
@@ -123,7 +139,6 @@ export default function Sidebar() {
             <p className="text-white text-xs font-medium truncate">{user?.name}</p>
             <p className="text-slate-500 text-xs truncate capitalize">{user?.role.replace('_', ' ')}</p>
           </div>
-          <Settings className="w-3.5 h-3.5 text-slate-500 ml-auto flex-shrink-0" />
         </div>
       </div>
     </aside>

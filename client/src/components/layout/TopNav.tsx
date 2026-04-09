@@ -17,6 +17,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/admin/tenants': 'Tenants',
   '/admin/cron-config': 'Cron Configuration',
   '/admin/sync-logs': 'Sync Logs',
+  '/settings': 'Settings',
 }
 
 export default function TopNav() {

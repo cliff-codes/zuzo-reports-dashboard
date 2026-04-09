@@ -15,6 +15,26 @@ import TenantsPage from './pages/admin/TenantsPage'
 import TenantDetailPage from './pages/admin/TenantDetailPage'
 import SyncLogsPage from './pages/admin/SyncLogsPage'
 import CronConfigPage from './pages/admin/CronConfigPage'
+import SettingsPage from './pages/Settings'
+import type { ReportPermissions } from './lib/dummy-data'
+
+const REPORT_ROUTES: [keyof ReportPermissions, string][] = [
+  ['queuePerformance', '/dashboard/queue-performance'],
+  ['agentPerformance', '/dashboard/agent-performance'],
+  ['productivitySummary', '/dashboard/productivity'],
+  ['conversations', '/dashboard/conversations'],
+  ['dispositions', '/dashboard/dispositions'],
+  ['intervalReports', '/dashboard/interval-reports'],
+  ['cases', '/dashboard/cases'],
+  ['responseTimes', '/dashboard/response-times'],
+]
+
+function getDefaultRoute(role: string, perms: ReportPermissions | null): string {
+  if (role === 'super_admin') return '/admin/tenants'
+  if (!perms) return '/settings'
+  const first = REPORT_ROUTES.find(([key]) => perms[key])
+  return first ? first[1] : '/settings'
+}
 
 function AppRoutes() {
   const { user, isLoading, activePermissions } = useAuth()
@@ -36,14 +56,19 @@ function AppRoutes() {
     )
   }
 
+  const defaultRoute = getDefaultRoute(user.role, activePermissions)
+
   return (
     <Layout>
       <Switch>
-        {/* Default redirect */}
+        {/* Default redirect — always resolves to a real registered route */}
         <Route path="/">
-          <Redirect to={activePermissions?.queuePerformance ? '/dashboard/queue-performance' : activePermissions?.agentPerformance ? '/dashboard/agent-performance' : user.role === 'super_admin' ? '/admin/tenants' : '/dashboard/queue-performance'} />
+          <Redirect to={defaultRoute} />
         </Route>
         <Route path="/login"><Redirect to="/" /></Route>
+
+        {/* Settings — available to all authenticated users */}
+        <Route path="/settings" component={SettingsPage} />
 
         {/* Dashboard routes — guarded by report permissions */}
         {activePermissions?.queuePerformance && (
@@ -83,7 +108,10 @@ function AppRoutes() {
 
         {/* Fallback */}
         <Route>
-          <div className="p-8 text-slate-500">Page not found.</div>
+          <div className="flex flex-col items-center justify-center h-64 text-slate-400">
+            <p className="text-lg font-medium">Page not found</p>
+            <p className="text-sm mt-1">The page you're looking for doesn't exist or you don't have access.</p>
+          </div>
         </Route>
       </Switch>
     </Layout>
