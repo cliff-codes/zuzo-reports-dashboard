@@ -10,7 +10,7 @@ export interface Column<T> {
   align?: 'left' | 'right' | 'center'
 }
 
-interface DataTableProps<T extends Record<string, unknown>> {
+interface DataTableProps<T> {
   data: T[]
   columns: Column<T>[]
   filename?: string
@@ -20,7 +20,7 @@ interface DataTableProps<T extends Record<string, unknown>> {
 
 type SortDir = 'asc' | 'desc' | null
 
-export default function DataTable<T extends Record<string, unknown>>({
+export default function DataTable<T>({
   data, columns, filename = 'export', searchable = true, pageSize = 10,
 }: DataTableProps<T>) {
   const [search, setSearch] = useState('')
@@ -78,7 +78,7 @@ export default function DataTable<T extends Record<string, unknown>>({
           </div>
         ) : <div />}
         <button
-          onClick={() => exportToCSV(data as Record<string, unknown>[], filename)}
+          onClick={() => exportToCSV(data as unknown as Record<string, unknown>[], filename)}
           className="flex items-center gap-1.5 text-sm text-slate-600 hover:text-blue-600 border border-slate-200 hover:border-blue-300 rounded-lg px-3 py-1.5 transition-colors"
         >
           <Download className="w-3.5 h-3.5" />
@@ -143,18 +143,54 @@ export default function DataTable<T extends Record<string, unknown>>({
           >
             Previous
           </button>
-          {Array.from({ length: Math.min(5, totalPages) }, (_, i) => {
-            const p = i + 1
-            return (
-              <button
-                key={p}
-                onClick={() => setPage(p)}
-                className={`w-7 h-7 text-xs rounded-lg transition-colors ${p === page ? 'bg-blue-600 text-white' : 'border border-slate-200 hover:bg-slate-50 text-slate-700'}`}
-              >
-                {p}
-              </button>
-            )
-          })}
+          {(() => {
+            const pages: (number | string)[] = []
+            const windowSize = 2
+
+            if (totalPages <= 7) {
+              // Show all pages if total is small
+              for (let i = 1; i <= totalPages; i++) pages.push(i)
+            } else {
+              // Always show page 1
+              pages.push(1)
+
+              if (page > windowSize + 2) {
+                pages.push('...')
+              }
+
+              // Show pages around current page
+              const start = Math.max(2, page - windowSize)
+              const end = Math.min(totalPages - 1, page + windowSize)
+
+              for (let i = start; i <= end; i++) {
+                pages.push(i)
+              }
+
+              if (page < totalPages - windowSize - 1) {
+                pages.push('...')
+              }
+
+              // Always show last page
+              if (totalPages > 1) {
+                pages.push(totalPages)
+              }
+            }
+
+            return pages.map((p, i) => {
+              if (p === '...') {
+                return <span key={`ellipsis-${i}`} className="px-2 text-xs text-slate-400">...</span>
+              }
+              return (
+                <button
+                  key={p}
+                  onClick={() => setPage(p as number)}
+                  className={`w-7 h-7 text-xs rounded-lg transition-colors ${p === page ? 'bg-blue-600 text-white' : 'border border-slate-200 hover:bg-slate-50 text-slate-700'}`}
+                >
+                  {p}
+                </button>
+              )
+            })
+          })()}
           <button
             onClick={() => setPage(p => Math.min(totalPages, p + 1))}
             disabled={page === totalPages}

@@ -133,11 +133,11 @@ export default function Sidebar() {
       <div className="px-4 py-3 border-t border-slate-700/50">
         <div className="flex items-center gap-2">
           <div className="w-7 h-7 rounded-full bg-slate-600 flex items-center justify-center flex-shrink-0">
-            <span className="text-white text-xs font-medium">{user?.name.charAt(0)}</span>
+            <span className="text-white text-xs font-medium">{user?.name?.charAt(0)}</span>
           </div>
           <div className="min-w-0">
             <p className="text-white text-xs font-medium truncate">{user?.name}</p>
-            <p className="text-slate-500 text-xs truncate capitalize">{user?.role.replace('_', ' ')}</p>
+            <p className="text-slate-500 text-xs truncate capitalize">Role: {user?.role?.replace('_', ' ')}</p>
           </div>
         </div>
       </div>

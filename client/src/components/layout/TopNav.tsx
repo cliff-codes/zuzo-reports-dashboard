@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { useLocation } from 'wouter'
+import { useAuth as useClerkAuth } from '@clerk/clerk-react'
+import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, LogOut, RefreshCw } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
-import { tenants } from '../../lib/dummy-data'
-import { formatDateTime } from '../../lib/utils'
+import { fetchAdminClients, type AdminClient } from '../../lib/admin-api'
 
 const PAGE_TITLES: Record<string, string> = {
   '/dashboard/queue-performance': 'Queue Performance',
@@ -22,16 +23,31 @@ const PAGE_TITLES: Record<string, string> = {
 
 export default function TopNav() {
   const [location] = useLocation()
-  const { user, activeTenantId, switchTenant, logout } = useAuth()
+  const { user, activeTenantId, activeTenantSlug, switchTenant, logout } = useAuth()
+  const { getToken } = useClerkAuth()
   const [tenantMenuOpen, setTenantMenuOpen] = useState(false)
   const [, navigate] = useLocation()
 
-  const activeTenant = tenants.find(t => t.id === activeTenantId)
+  // Fetch real tenants from API
+  const { data: apiTenants = [] } = useQuery({
+    queryKey: ['admin', 'clients'],
+    queryFn: () => fetchAdminClients(getToken),
+    enabled: user?.role === 'super_admin',
+    staleTime: 5 * 60 * 1000, // 5 minutes
+  })
+
+  // Find active tenant from API data
+  const activeTenant = apiTenants.find((t: AdminClient) => t.id === activeTenantId)
   const pageTitle = Object.entries(PAGE_TITLES).find(([path]) => location.startsWith(path))?.[1] ?? 'Dashboard'
 
   function handleLogout() {
     logout()
     navigate('/login')
+  }
+
+  function handleSwitchTenant(tenant: AdminClient) {
+    switchTenant(tenant.id, tenant.slug)
+    setTenantMenuOpen(false)
   }
 
   return (
@@ -40,10 +56,10 @@ export default function TopNav() {
 
       <div className="flex items-center gap-3">
         {/* Last sync */}
-        {activeTenant?.lastSync && (
+        {activeTenantSlug && (
           <div className="flex items-center gap-1.5 text-slate-400 text-xs">
             <RefreshCw className="w-3 h-3" />
-            <span>Last sync: {formatDateTime(activeTenant.lastSync)}</span>
+            <span>Tenant: {activeTenantSlug}</span>
           </div>
         )}
 
@@ -60,13 +76,13 @@ export default function TopNav() {
             </button>
             {tenantMenuOpen && (
               <div className="absolute right-0 top-full mt-1 w-52 bg-white border border-slate-200 rounded-xl shadow-lg z-50 py-1">
-                {tenants.map(t => (
+                {apiTenants.map((t: AdminClient) => (
                   <button
                     key={t.id}
-                    onClick={() => { switchTenant(t.id); setTenantMenuOpen(false) }}
+                    onClick={() => handleSwitchTenant(t)}
                     className={`w-full text-left px-3 py-2 text-sm hover:bg-slate-50 transition-colors flex items-center gap-2 ${t.id === activeTenantId ? 'text-blue-600 font-medium' : 'text-slate-700'}`}
                   >
-                    <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${t.status === 'active' ? 'bg-green-500' : 'bg-slate-300'}`} />
+                    <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${t.adminEmail ? 'bg-green-500' : 'bg-slate-300'}`} />
                     {t.name}
                   </button>
                 ))}

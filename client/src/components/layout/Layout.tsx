@@ -2,12 +2,10 @@ import type { ReactNode } from 'react'
 import Sidebar from './Sidebar'
 import TopNav from './TopNav'
 import { useAuth } from '../../context/AuthContext'
-import { tenants } from '../../lib/dummy-data'
 
 export default function Layout({ children }: { children: ReactNode }) {
-  const { user, activeTenantId } = useAuth()
-  const activeTenant = tenants.find(t => t.id === activeTenantId)
-  const isViewingAsTenant = user?.role === 'super_admin' && activeTenant
+  const { user, activeTenantSlug } = useAuth()
+  const isViewingAsTenant = user?.role === 'super_admin' && activeTenantSlug
 
   return (
     <div className="flex h-screen overflow-hidden bg-slate-50">
@@ -16,7 +14,7 @@ export default function Layout({ children }: { children: ReactNode }) {
         {/* Super-admin impersonation banner */}
         {isViewingAsTenant && (
           <div className="bg-amber-500 px-4 py-1.5 text-center text-sm text-white font-medium flex-shrink-0">
-            Viewing as: <strong>{activeTenant.name}</strong> — you are in super-admin mode
+            Viewing as: <strong>{activeTenantSlug}</strong> — you are in super-admin mode
           </div>
         )}
         <TopNav />

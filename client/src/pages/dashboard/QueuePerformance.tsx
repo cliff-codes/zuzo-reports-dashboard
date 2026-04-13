@@ -1,15 +1,22 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { useAuth as useClerkAuth } from '@clerk/clerk-react'
 import {
   ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
   ResponsiveContainer, BarChart, PieChart, Pie, Cell,
 } from 'recharts'
-import { Phone, CheckCircle, Percent, Clock, TrendingUp } from 'lucide-react'
+import { Phone, CheckCircle, Percent, Clock, TrendingUp, AlertCircle } from 'lucide-react'
 import StatsCard from '../../components/shared/StatsCard'
 import DataTable, { type Column } from '../../components/shared/DataTable'
 import DateRangePicker, { type DateRangeOption } from '../../components/shared/DateRangePicker'
 import { useAuth } from '../../context/AuthContext'
-import { fetchQueuePerformance, type QueueRow } from '../../lib/dummy-data'
+import {
+  fetchQueuePerformanceLatest,
+  fetchQueuePerformanceHistory,
+  transformQueuePerformancePayload,
+  transformQueuePerformanceHistory,
+  type QueueRow,
+} from '../../lib/reports-api'
 import { formatNumber, formatPercent, formatDuration } from '../../lib/utils'
 
 const VOICE_COLOR = '#3b82f6'
@@ -17,12 +24,12 @@ const CHAT_COLOR = '#8b5cf6'
 
 const queueColumns: Column<QueueRow>[] = [
   { key: 'queue', label: 'Queue', sortable: true },
-  { key: 'offered', label: 'Offered', sortable: true, align: 'right', render: v => formatNumber(v as number) },
-  { key: 'answered', label: 'Answered', sortable: true, align: 'right', render: v => formatNumber(v as number) },
-  { key: 'abandoned', label: 'Abandoned', sortable: true, align: 'right', render: v => (
+  { key: 'offered', label: 'Offered', sortable: true, align: 'right', render: (v: unknown) => formatNumber(v as number) },
+  { key: 'answered', label: 'Answered', sortable: true, align: 'right', render: (v: unknown) => formatNumber(v as number) },
+  { key: 'abandoned', label: 'Abandoned', sortable: true, align: 'right', render: (v: unknown) => (
     <span className="text-red-600">{formatNumber(v as number)}</span>
   )},
-  { key: 'sla', label: 'SLA %', sortable: true, align: 'right', render: v => (
+  { key: 'sla', label: 'SLA %', sortable: true, align: 'right', render: (v: unknown) => (
     <span className={`font-medium ${(v as number) >= 85 ? 'text-green-600' : (v as number) >= 75 ? 'text-amber-600' : 'text-red-600'}`}>
       {formatPercent(v as number)}
     </span>
@@ -32,23 +39,116 @@ const queueColumns: Column<QueueRow>[] = [
 ]
 
 export default function QueuePerformance() {
-  const { activeTenantId } = useAuth()
+  const { activeTenantId, activeTenantSlug } = useAuth()
+  const { getToken } = useClerkAuth()
   const [dateRange, setDateRange] = useState<DateRangeOption>('last_30_days')
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['/api/queue-performance', activeTenantId, dateRange],
-    queryFn: () => fetchQueuePerformance(activeTenantId ?? 1),
+  // Determine if we need historical data based on date range
+  const needsHistory = dateRange === 'last_7_days' || dateRange === 'last_30_days'
+
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['reports', 'queue-performance', activeTenantId, dateRange],
+    queryFn: async () => {
+      if (!activeTenantId) throw new Error('No tenant selected')
+      if (!activeTenantSlug) throw new Error('No tenant slug available')
+
+      console.log("Fetching queue performance for tenant:", activeTenantId, activeTenantSlug)
+
+      // For history view, we need to fetch multiple snapshots
+      if (needsHistory) {
+        const days = dateRange === 'last_7_days' ? 7 : 30
+        const to = new Date()
+        const from = new Date()
+        from.setDate(from.getDate() - days)
+
+        const { reports } = await fetchQueuePerformanceHistory(getToken, {
+          tenantSlug: activeTenantSlug,
+          from: from.toISOString(),
+          to: to.toISOString(),
+          limit: days,
+        })
+        console.log("Queue performance history:", reports)
+
+        if (reports.length === 0) {
+          // Fallback to latest if no history
+          const { report } = await fetchQueuePerformanceLatest(getToken, activeTenantSlug)
+          return transformQueuePerformancePayload(report)
+        }
+
+        return transformQueuePerformanceHistory(reports)
+      }
+
+      // Single snapshot view (today/yesterday)
+      const { report } = await fetchQueuePerformanceLatest(getToken, activeTenantSlug)
+      return transformQueuePerformancePayload(report)
+    },
+    enabled: !!activeTenantId && !!activeTenantSlug,
+    staleTime: 5 * 60 * 1000, // 5 minutes
   })
+
+  const displayDays = useMemo(() => {
+    if (!data) return []
+    const { daily } = data
+    if (dateRange === 'last_7_days') return daily.slice(-7)
+    if (dateRange === 'yesterday' || dateRange === 'today') return daily.slice(-1)
+    return daily
+  }, [data, dateRange])
+
+  const channelData = useMemo(() => {
+    if (!data) return []
+    return [
+      { name: 'Voice', value: data.voicePct, color: VOICE_COLOR },
+      { name: 'Webchat', value: data.webchatPct, color: CHAT_COLOR },
+    ]
+  }, [data])
 
   if (isLoading) return <LoadingState />
 
-  const { daily, intraday, queues, voicePct, webchatPct, kpi } = data!
-  const displayDays = dateRange === 'last_7_days' ? daily.slice(-7) : dateRange === 'yesterday' ? daily.slice(-1) : dateRange === 'today' ? daily.slice(-1) : daily
+  if (error) {
+    return (
+      <div className="space-y-6">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-slate-900 font-semibold text-lg">Queue Performance</h2>
+            <p className="text-slate-500 text-sm">Inbound call queue analytics</p>
+          </div>
+          <DateRangePicker value={dateRange} onChange={setDateRange} />
+        </div>
+        <div className="bg-red-50 border border-red-200 rounded-xl p-6 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="text-red-900 font-medium">Failed to load report</p>
+            <p className="text-red-700 text-sm mt-1">{(error as Error).message}</p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
-  const channelData = [
-    { name: 'Voice', value: voicePct, color: VOICE_COLOR },
-    { name: 'Webchat', value: webchatPct, color: CHAT_COLOR },
-  ]
+  if (!data) {
+    return (
+      <div className="space-y-6">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-slate-900 font-semibold text-lg">Queue Performance</h2>
+            <p className="text-slate-500 text-sm">Inbound call queue analytics</p>
+          </div>
+          <DateRangePicker value={dateRange} onChange={setDateRange} />
+        </div>
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="text-amber-900 font-medium">No data available</p>
+            <p className="text-amber-700 text-sm mt-1">
+              No queue performance reports found for this tenant. Run a sync to generate reports.
+            </p>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const { intraday, queues, kpi } = data
 
   return (
     <div className="space-y-6">
@@ -93,7 +193,7 @@ export default function QueuePerformance() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Intra-day */}
         <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-          <h3 className="text-slate-800 font-semibold text-sm mb-4">Intra-Day Interaction Volume (30-min)</h3>
+          <h3 className="text-slate-800 font-semibold text-sm mb-4">Intra-Day Interaction Volume (15-min)</h3>
           <ResponsiveContainer width="100%" height={220}>
             <BarChart data={intraday}>
               <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
@@ -135,7 +235,7 @@ export default function QueuePerformance() {
       {/* Queue breakdown table */}
       <div>
         <h3 className="text-slate-800 font-semibold text-sm mb-3">Queue Breakdown</h3>
-        <DataTable data={queues as unknown as Record<string, unknown>[]} columns={queueColumns as Column<Record<string, unknown>>[]} filename="queue-performance" />
+        <DataTable data={queues} columns={queueColumns} filename="queue-performance" />
       </div>
     </div>
   )

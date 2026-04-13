@@ -1,24 +1,75 @@
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useAuth as useClerkAuth } from '@clerk/clerk-react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { z } from 'zod'
 import { Link } from 'wouter'
-import { Building2, ExternalLink, CheckCircle, XCircle, ChevronRight } from 'lucide-react'
-import { fetchTenants, fetchCronRuns } from '../../lib/dummy-data'
+import { Building2, CheckCircle, XCircle, ChevronRight } from 'lucide-react'
+import { createAdminClient, fetchAdminClients } from '../../lib/admin-api'
 import { formatDateTime } from '../../lib/utils'
 
+const createTenantSchema = z.object({
+  tenantName: z.string().trim().min(2, 'Tenant name must be at least 2 characters'),
+  tenantSlug: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Tenant slug can only contain lowercase letters, numbers, and hyphens'),
+  adminEmail: z.string().trim().email('Enter a valid admin email'),
+})
+
+type CreateTenantForm = z.infer<typeof createTenantSchema>
+
 export default function TenantsPage() {
-  const { data: tenants, isLoading } = useQuery({
-    queryKey: ['/api/admin/tenants'],
-    queryFn: fetchTenants,
+  const { getToken } = useClerkAuth()
+  const queryClient = useQueryClient()
+  const {
+    register,
+    handleSubmit,
+    reset,
+    formState: { errors, isSubmitting },
+  } = useForm<CreateTenantForm>({
+    resolver: zodResolver(createTenantSchema),
+    defaultValues: {
+      tenantName: '',
+      tenantSlug: '',
+      adminEmail: '',
+    },
   })
-  const { data: runs } = useQuery({
-    queryKey: ['/api/admin/sync-logs'],
-    queryFn: fetchCronRuns,
+
+  const { data: tenants, isLoading, isError, error } = useQuery({
+    queryKey: ['admin', 'clients'],
+    queryFn: () => fetchAdminClients(getToken),
   })
+
+  const createTenantMutation = useMutation({
+    mutationFn: (values: CreateTenantForm) => createAdminClient(getToken, values),
+    onSuccess: async () => {
+      reset()
+      await queryClient.invalidateQueries({ queryKey: ['admin', 'clients'] })
+    },
+  })
+
+  const activeTenants = tenants?.filter(tenant => !!tenant.adminEmail).length ?? 0
+  const inactiveTenants = (tenants?.length ?? 0) - activeTenants
+
+  async function onSubmit(values: CreateTenantForm) {
+    await createTenantMutation.mutateAsync(values)
+  }
 
   if (isLoading) return (
     <div className="space-y-4 animate-pulse">
       {Array.from({ length: 3 }).map((_, i) => <div key={i} className="h-28 bg-slate-200 rounded-xl" />)}
     </div>
   )
+
+  if (isError) {
+    return (
+      <div className="bg-red-50 border border-red-200 rounded-lg p-4 text-sm text-red-700">
+        Failed to load tenants: {(error as Error).message}
+      </div>
+    )
+  }
 
   return (
     <div className="space-y-6">
@@ -27,10 +78,52 @@ export default function TenantsPage() {
           <h2 className="text-slate-900 font-semibold text-lg">Tenants</h2>
           <p className="text-slate-500 text-sm">Manage client tenants, credentials, and report permissions</p>
         </div>
-        <button className="bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium px-4 py-2 rounded-lg transition-colors">
-          + Add Tenant
-        </button>
       </div>
+
+      <form onSubmit={handleSubmit(onSubmit)} className="bg-white rounded-xl border border-slate-200 shadow-sm p-4">
+        <h3 className="text-slate-900 text-sm font-semibold">Add Tenant</h3>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3">
+          <div>
+            <input
+              {...register('tenantName')}
+              placeholder="Tenant name"
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+            />
+            {errors.tenantName && <p className="text-xs text-red-600 mt-1">{errors.tenantName.message}</p>}
+          </div>
+          <div>
+            <input
+              {...register('tenantSlug')}
+              placeholder="tenant-slug"
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+            />
+            {errors.tenantSlug && <p className="text-xs text-red-600 mt-1">{errors.tenantSlug.message}</p>}
+          </div>
+          <div>
+            <input
+              {...register('adminEmail')}
+              type="email"
+              placeholder="admin@tenant.com"
+              className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+            />
+            {errors.adminEmail && <p className="text-xs text-red-600 mt-1">{errors.adminEmail.message}</p>}
+          </div>
+        </div>
+
+        {createTenantMutation.isError && (
+          <p className="text-sm text-red-600 mt-2">{(createTenantMutation.error as Error).message}</p>
+        )}
+
+        <div className="mt-3">
+          <button
+            type="submit"
+            disabled={isSubmitting || createTenantMutation.isPending}
+            className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white text-sm font-medium px-4 py-2 rounded-lg transition-colors"
+          >
+            {createTenantMutation.isPending ? 'Creating...' : '+ Add Tenant'}
+          </button>
+        </div>
+      </form>
 
       {/* Stats row */}
       <div className="grid grid-cols-3 gap-4">
@@ -39,11 +132,11 @@ export default function TenantsPage() {
           <p className="text-slate-500 text-sm mt-1">Total Tenants</p>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm text-center">
-          <p className="text-2xl font-bold text-green-600">{tenants?.filter(t => t.status === 'active').length ?? 0}</p>
+          <p className="text-2xl font-bold text-green-600">{activeTenants}</p>
           <p className="text-slate-500 text-sm mt-1">Active</p>
         </div>
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm text-center">
-          <p className="text-2xl font-bold text-slate-400">{tenants?.filter(t => t.status === 'inactive').length ?? 0}</p>
+          <p className="text-2xl font-bold text-slate-400">{inactiveTenants}</p>
           <p className="text-slate-500 text-sm mt-1">Inactive</p>
         </div>
       </div>
@@ -51,7 +144,7 @@ export default function TenantsPage() {
       {/* Tenant cards */}
       <div className="space-y-3">
         {tenants?.map(tenant => {
-          const lastRun = runs?.filter(r => r.tenantId === tenant.id).sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0]
+          const status = tenant.adminEmail ? 'active' : 'inactive'
           return (
             <div key={tenant.id} className="bg-white rounded-xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow">
               <div className="p-5">
@@ -63,12 +156,12 @@ export default function TenantsPage() {
                     <div>
                       <div className="flex items-center gap-2">
                         <h3 className="text-slate-900 font-semibold">{tenant.name}</h3>
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${tenant.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-slate-100 text-slate-500'}`}>
-                          {tenant.status === 'active' ? <CheckCircle className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
-                          {tenant.status}
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${status === 'active' ? 'bg-green-100 text-green-700' : 'bg-slate-100 text-slate-500'}`}>
+                          {status === 'active' ? <CheckCircle className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
+                          {status}
                         </span>
                       </div>
-                      <p className="text-slate-500 text-sm mt-0.5">{tenant.contactEmail}</p>
+                      <p className="text-slate-500 text-sm mt-0.5">{tenant.adminEmail ?? 'No tenant admin email'}</p>
                     </div>
                   </div>
                   <Link href={`/admin/tenants/${tenant.id}`}>
@@ -80,33 +173,16 @@ export default function TenantsPage() {
 
                 <div className="mt-4 grid grid-cols-3 gap-4 pt-4 border-t border-slate-100">
                   <div>
-                    <p className="text-xs text-slate-500">Base URL</p>
-                    <div className="flex items-center gap-1 mt-1">
-                      <p className="text-sm text-slate-700 truncate">{tenant.baseUrl}</p>
-                      <ExternalLink className="w-3 h-3 text-slate-400 flex-shrink-0" />
-                    </div>
+                    <p className="text-xs text-slate-500">Slug</p>
+                    <p className="text-sm text-slate-700 mt-1">{tenant.slug}</p>
                   </div>
                   <div>
-                    <p className="text-xs text-slate-500">Last Sync</p>
-                    <p className="text-sm text-slate-700 mt-1">
-                      {tenant.lastSync ? formatDateTime(tenant.lastSync) : <span className="text-slate-400">Never</span>}
-                    </p>
+                    <p className="text-xs text-slate-500">Created</p>
+                    <p className="text-sm text-slate-700 mt-1">{formatDateTime(tenant.createdAt)}</p>
                   </div>
                   <div>
-                    <p className="text-xs text-slate-500">Last Run Status</p>
-                    <div className="mt-1">
-                      {lastRun ? (
-                        <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${
-                          lastRun.status === 'success' ? 'bg-green-100 text-green-700' :
-                          lastRun.status === 'partial' ? 'bg-amber-100 text-amber-700' :
-                          'bg-red-100 text-red-700'
-                        }`}>
-                          {lastRun.status}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400 text-sm">—</span>
-                      )}
-                    </div>
+                    <p className="text-xs text-slate-500">Password Reset</p>
+                    <p className="text-sm text-slate-700 mt-1">{tenant.mustChangePassword ? 'Required' : 'Not required'}</p>
                   </div>
                 </div>
               </div>

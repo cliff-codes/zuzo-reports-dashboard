@@ -37,7 +37,7 @@ function getDefaultRoute(role: string, perms: ReportPermissions | null): string 
 }
 
 function AppRoutes() {
-  const { user, isLoading, activePermissions } = useAuth()
+  const { user, isLoading, activePermissions, isSignedIn, authError, logout } = useAuth()
 
   if (isLoading) {
     return (
@@ -48,6 +48,27 @@ function AppRoutes() {
   }
 
   if (!user) {
+    if (isSignedIn && authError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+            <h2 className="text-slate-900 text-lg font-semibold">Session validation failed</h2>
+            <p className="text-slate-600 text-sm mt-2">
+              Your sign-in succeeded, but the backend could not validate your session.
+            </p>
+            <p className="text-slate-500 text-xs mt-2">{authError}</p>
+            <button
+              type="button"
+              onClick={logout}
+              className="mt-4 w-full bg-slate-900 hover:bg-slate-800 text-white rounded-lg py-2 text-sm font-medium transition-colors"
+            >
+              Sign out and try again
+            </button>
+          </div>
+        </div>
+      )
+    }
+
     return (
       <Switch>
         <Route path="/login" component={Login} />

@@ -1,15 +1,22 @@
-import { useState } from 'react'
+import { useState, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { useAuth as useClerkAuth } from '@clerk/clerk-react'
 import {
   PieChart, Pie, Cell, LineChart, Line, XAxis, YAxis,
   CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts'
-import { MessageSquare, Star, ThumbsUp, ThumbsDown } from 'lucide-react'
+import { MessageSquare, Star, ThumbsUp, ThumbsDown, AlertCircle } from 'lucide-react'
 import StatsCard from '../../components/shared/StatsCard'
 import DataTable, { type Column } from '../../components/shared/DataTable'
 import DateRangePicker, { type DateRangeOption } from '../../components/shared/DateRangePicker'
 import { useAuth } from '../../context/AuthContext'
-import { fetchConversations, type ConversationRow } from '../../lib/dummy-data'
+import {
+  fetchConversationHistoryLatest,
+  fetchConversationHistoryHistory,
+  transformConversationHistoryPayload,
+  transformConversationHistoryHistory,
+  type ConversationRow,
+} from '../../lib/reports-api'
 import { formatNumber, formatPercent, formatDateTime } from '../../lib/utils'
 import { cn } from '../../lib/utils'
 
@@ -39,45 +46,115 @@ const convColumns: Column<ConversationRow>[] = [
 ]
 
 export default function Conversations() {
-  const { activeTenantId } = useAuth()
+  const { activeTenantId, activeTenantSlug } = useAuth()
+  const { getToken } = useClerkAuth()
   const [dateRange, setDateRange] = useState<DateRangeOption>('last_7_days')
   const [channelFilter, setChannelFilter] = useState('All')
   const [sentimentFilter, setSentimentFilter] = useState('All')
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['/api/conversations', activeTenantId, dateRange],
-    queryFn: () => fetchConversations(activeTenantId ?? 1),
+  const needsHistory = dateRange === 'last_7_days' || dateRange === 'last_30_days'
+
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['reports', 'conversation-history', activeTenantId, dateRange],
+    queryFn: async () => {
+      if (!activeTenantId) throw new Error('No tenant selected')
+      if (!activeTenantSlug) throw new Error('No tenant slug available')
+
+      if (needsHistory) {
+        const days = dateRange === 'last_7_days' ? 7 : 30
+        const to = new Date()
+        const from = new Date()
+        from.setDate(from.getDate() - days)
+
+        const { reports } = await fetchConversationHistoryHistory(getToken, {
+          tenantSlug: activeTenantSlug,
+          from: from.toISOString(),
+          to: to.toISOString(),
+          limit: days,
+        })
+
+        if (reports.length === 0) {
+          const { report } = await fetchConversationHistoryLatest(getToken, activeTenantSlug)
+          return transformConversationHistoryPayload(report)
+        }
+
+        return transformConversationHistoryHistory(reports)
+      }
+
+      const { report } = await fetchConversationHistoryLatest(getToken, activeTenantSlug)
+      return transformConversationHistoryPayload(report)
+    },
+    enabled: !!activeTenantId && !!activeTenantSlug,
+    staleTime: 5 * 60 * 1000,
   })
+
+  // Compute derived values safely (must be before early returns to maintain hook order)
+  const conversations = data?.conversations ?? []
+  const daily = data?.daily ?? []
+  const sentimentDist = data?.sentimentDist ?? []
+  const kpi = data?.kpi
+
+  const filteredConvs = useMemo(() => {
+    return conversations.filter((c: ConversationRow) => {
+      if (channelFilter !== 'All' && c.channel !== channelFilter) return false
+      if (sentimentFilter !== 'All' && c.sentiment !== sentimentFilter) return false
+      return true
+    })
+  }, [conversations, channelFilter, sentimentFilter])
+
+  const channels = useMemo(() => {
+    return ['All', ...Array.from(new Set(conversations.map((c: ConversationRow) => c.channel)))]
+  }, [conversations])
+
+  const sentiments = ['All', 'Positive', 'Neutral', 'Negative']
 
   if (isLoading) return <LoadingState />
 
-  const { conversations, daily, kpi, sentimentDist } = data!
+  if (error) {
+    return (
+      <div className="space-y-6">
+        <Header dateRange={dateRange} onDateChange={setDateRange} />
+        <div className="bg-red-50 border border-red-200 rounded-xl p-6 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="text-red-900 font-medium">Failed to load report</p>
+            <p className="text-red-700 text-sm mt-1">{(error as Error).message}</p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
-  const filteredConvs = conversations.filter(c => {
-    if (channelFilter !== 'All' && c.channel !== channelFilter) return false
-    if (sentimentFilter !== 'All' && c.sentiment !== sentimentFilter) return false
-    return true
-  })
+  if (!data) {
+    return (
+      <div className="space-y-6">
+        <Header dateRange={dateRange} onDateChange={setDateRange} />
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="text-amber-900 font-medium">No data available</p>
+            <p className="text-amber-700 text-sm mt-1">
+              No conversation history reports found for this tenant. Run a sync to generate reports.
+            </p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
-  const channels = ['All', ...Array.from(new Set(conversations.map(c => c.channel)))]
-  const sentiments = ['All', 'Positive', 'Neutral', 'Negative']
+  // After the !data check, kpi is guaranteed to exist
+  const kpiData = kpi!
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-slate-900 font-semibold text-lg">Conversations</h2>
-          <p className="text-slate-500 text-sm">Interaction logs with AI summary and sentiment analysis</p>
-        </div>
-        <DateRangePicker value={dateRange} onChange={setDateRange} />
-      </div>
+      <Header dateRange={dateRange} onDateChange={setDateRange} />
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatsCard title="Total Conversations" value={formatNumber(kpi.total)} icon={MessageSquare} color="blue" trend={7} />
-        <StatsCard title="Avg CSAT" value={`${kpi.avgCsat.toFixed(1)} / 5`} icon={Star} color="amber" trend={3} />
-        <StatsCard title="Positive Sentiment" value={formatPercent(kpi.positivePct)} icon={ThumbsUp} color="green" trend={5} />
-        <StatsCard title="Negative Sentiment" value={formatPercent(kpi.negativePct)} icon={ThumbsDown} color="red" trend={-4} />
+        <StatsCard title="Total Conversations" value={formatNumber(kpiData.total)} icon={MessageSquare} color="blue" />
+        <StatsCard title="Avg CSAT" value={`${kpiData.avgCsat.toFixed(1)} / 5`} icon={Star} color="amber" />
+        <StatsCard title="Positive Sentiment" value={formatPercent(kpiData.positivePct)} icon={ThumbsUp} color="green" />
+        <StatsCard title="Negative Sentiment" value={formatPercent(kpiData.negativePct)} icon={ThumbsDown} color="red" />
       </div>
 
       {/* Charts */}
@@ -95,7 +172,7 @@ export default function Conversations() {
               </PieChart>
             </ResponsiveContainer>
             <div className="space-y-3">
-              {sentimentDist.map(d => (
+              {sentimentDist.map((d: { name: string; value: number; color: string }) => (
                 <div key={d.name} className="flex items-center justify-between gap-6">
                   <div className="flex items-center gap-2">
                     <span className="w-3 h-3 rounded-full" style={{ background: d.color }} />
@@ -103,7 +180,7 @@ export default function Conversations() {
                   </div>
                   <div className="text-right">
                     <span className="text-slate-900 font-semibold text-sm">{formatNumber(d.value)}</span>
-                    <span className="text-slate-400 text-xs ml-1">({formatPercent((d.value / kpi.total) * 100, 0)})</span>
+                    <span className="text-slate-400 text-xs ml-1">({formatPercent((d.value / kpiData.total) * 100, 0)})</span>
                   </div>
                 </div>
               ))}
@@ -131,7 +208,7 @@ export default function Conversations() {
         <span className="text-slate-500 text-sm">Filter:</span>
         <div className="flex items-center gap-1">
           <span className="text-xs text-slate-500 mr-1">Channel:</span>
-          {channels.map(c => (
+          {channels.map((c: string) => (
             <button
               key={c}
               onClick={() => setChannelFilter(c)}
@@ -143,7 +220,7 @@ export default function Conversations() {
         </div>
         <div className="flex items-center gap-1">
           <span className="text-xs text-slate-500 mr-1">Sentiment:</span>
-          {sentiments.map(s => (
+          {sentiments.map((s: string) => (
             <button
               key={s}
               onClick={() => setSentimentFilter(s)}
@@ -159,12 +236,30 @@ export default function Conversations() {
       <div>
         <h3 className="text-slate-800 font-semibold text-sm mb-3">Conversation Log ({filteredConvs.length})</h3>
         <DataTable
-          data={filteredConvs as unknown as Record<string, unknown>[]}
-          columns={convColumns as Column<Record<string, unknown>>[]}
+          data={filteredConvs}
+          columns={convColumns}
           filename="conversations"
           pageSize={8}
         />
       </div>
+    </div>
+  )
+}
+
+function Header({
+  dateRange,
+  onDateChange,
+}: {
+  dateRange: DateRangeOption
+  onDateChange: (v: DateRangeOption) => void
+}) {
+  return (
+    <div className="flex items-center justify-between">
+      <div>
+        <h2 className="text-slate-900 font-semibold text-lg">Conversations</h2>
+        <p className="text-slate-500 text-sm">Interaction logs with AI summary and sentiment analysis</p>
+      </div>
+      <DateRangePicker value={dateRange} onChange={onDateChange} />
     </div>
   )
 }
