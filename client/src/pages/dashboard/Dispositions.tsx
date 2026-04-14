@@ -1,149 +1,278 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { useAuth as useClerkAuth } from '@clerk/clerk-react'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
-  ResponsiveContainer, ScatterChart, Scatter, ZAxis, Cell,
+  ResponsiveContainer,
 } from 'recharts'
-import { Tag, Hash, PhoneCall, UserX } from 'lucide-react'
+import { Tag, Hash, PhoneCall, UserX, AlertCircle } from 'lucide-react'
 import StatsCard from '../../components/shared/StatsCard'
 import DataTable, { type Column } from '../../components/shared/DataTable'
 import DateRangePicker, { type DateRangeOption } from '../../components/shared/DateRangePicker'
 import { useAuth } from '../../context/AuthContext'
-import { fetchDispositions } from '../../lib/dummy-data'
+import {
+  fetchProductivityLatest,
+  fetchProductivityHistory,
+  transformDispositionsPayload,
+  transformDispositionsHistory,
+  type DispositionRow,
+} from '../../lib/reports-api'
 import { formatNumber } from '../../lib/utils'
 
-const BUBBLE_COLORS = ['#3b82f6', '#8b5cf6', '#22c55e', '#f59e0b', '#ef4444', '#06b6d4', '#ec4899', '#84cc16']
-
-interface MatrixRow {
-  category: string
-  [k: string]: string | number
+const CHANNEL_COLORS: Record<string, string> = {
+  calls:    '#3b82f6',
+  emails:   '#8b5cf6',
+  chats:    '#06b6d4',
+  sms:      '#f59e0b',
+  whatsapp: '#22c55e',
+  social:   '#ec4899',
 }
 
-export default function Dispositions() {
-  const { activeTenantId } = useAuth()
-  const [dateRange, setDateRange] = useState<DateRangeOption>('last_7_days')
+const dispositionColumns: Column<DispositionRow>[] = [
+  { key: 'category', label: 'Disposition', sortable: true },
+  {
+    key: 'count',
+    label: 'Total',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => <span className="font-semibold">{formatNumber(v as number)}</span>,
+  },
+  {
+    key: 'calls',
+    label: 'Calls',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => <span className="text-blue-600">{formatNumber(v as number)}</span>,
+  },
+  {
+    key: 'emails',
+    label: 'Emails',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => <span className="text-violet-600">{formatNumber(v as number)}</span>,
+  },
+  {
+    key: 'chats',
+    label: 'Chats',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => <span className="text-cyan-600">{formatNumber(v as number)}</span>,
+  },
+  {
+    key: 'sms',
+    label: 'SMS',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => <span className="text-amber-600">{formatNumber(v as number)}</span>,
+  },
+  {
+    key: 'whatsapp',
+    label: 'WhatsApp',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => <span className="text-green-600">{formatNumber(v as number)}</span>,
+  },
+  {
+    key: 'callbacks',
+    label: 'Callbacks',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => formatNumber(v as number),
+  },
+  {
+    key: 'uniqueContacts',
+    label: 'Unique Contacts',
+    sortable: true,
+    align: 'right',
+    render: (v: unknown) => formatNumber(v as number),
+  },
+  { key: 'avgHandleTime', label: 'Avg Handle', sortable: true, align: 'right' },
+]
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['/api/dispositions', activeTenantId, dateRange],
-    queryFn: () => fetchDispositions(activeTenantId ?? 1),
+export default function Dispositions() {
+  const { activeTenantId, activeTenantSlug } = useAuth()
+  const { getToken } = useClerkAuth()
+  const [dateRange, setDateRange] = useState<DateRangeOption>('last_30_days')
+
+  const needsHistory = dateRange === 'last_7_days' || dateRange === 'last_30_days'
+
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['reports', 'dispositions', activeTenantId, dateRange],
+    queryFn: async () => {
+      if (!activeTenantId) throw new Error('No tenant selected')
+      if (!activeTenantSlug) throw new Error('No tenant slug available')
+
+      if (needsHistory) {
+        const days = dateRange === 'last_7_days' ? 7 : 30
+        const to = new Date()
+        const from = new Date()
+        from.setDate(from.getDate() - days)
+
+        const { reports } = await fetchProductivityHistory(getToken, {
+          tenantSlug: activeTenantSlug,
+          from: from.toISOString(),
+          to: to.toISOString(),
+          limit: days,
+        })
+
+        if (reports.length === 0) {
+          const { report } = await fetchProductivityLatest(getToken, activeTenantSlug)
+          return transformDispositionsPayload(report)
+        }
+
+        return transformDispositionsHistory(reports)
+      }
+
+      const { report } = await fetchProductivityLatest(getToken, activeTenantSlug)
+      return transformDispositionsPayload(report)
+    },
+    enabled: !!activeTenantId && !!activeTenantSlug,
+    staleTime: 5 * 60 * 1000,
   })
 
   if (isLoading) return <LoadingState />
 
-  const { bubbles, inboundCategories, retailerInbound, dayMatrix, kpi } = data!
+  if (error) {
+    return (
+      <div className="space-y-6">
+        <Header dateRange={dateRange} onDateChange={setDateRange} />
+        <div className="bg-red-50 border border-red-200 rounded-xl p-6 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="text-red-900 font-medium">Failed to load report</p>
+            <p className="text-red-700 text-sm mt-1">{(error as Error).message}</p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
-  const matrixKeys = dayMatrix.length > 0
-    ? Object.keys(dayMatrix[0]).filter(k => k !== 'category')
-    : []
+  if (!data) {
+    return (
+      <div className="space-y-6">
+        <Header dateRange={dateRange} onDateChange={setDateRange} />
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="text-amber-900 font-medium">No data available</p>
+            <p className="text-amber-700 text-sm mt-1">
+              No disposition reports found for this tenant. Run a sync to generate reports.
+            </p>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
-  const matrixColumns: Column<MatrixRow>[] = [
-    { key: 'category', label: 'Date', sortable: true },
-    ...matrixKeys.map(k => ({
-      key: k as keyof MatrixRow,
-      label: k,
-      sortable: true,
-      align: 'right' as const,
-      render: (v: MatrixRow[keyof MatrixRow]) => String(v),
-    })),
-  ]
+  const { dispositions, kpi } = data
+
+  // Top 12 by volume for charts
+  const chartData = dispositions.slice(0, 12)
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-slate-900 font-semibold text-lg">Dispositions</h2>
-          <p className="text-slate-500 text-sm">Outcome categorisation and call disposition analytics</p>
-        </div>
-        <DateRangePicker value={dateRange} onChange={setDateRange} />
-      </div>
+      <Header dateRange={dateRange} onDateChange={setDateRange} />
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatsCard title="Total Dispositions" value={formatNumber(kpi.total)} icon={Tag} color="blue" trend={3} />
+        <StatsCard title="Total Dispositions" value={formatNumber(kpi.total)} icon={Tag} color="blue" />
         <StatsCard title="Top Category" value={kpi.topCategory} icon={Hash} color="purple" />
-        <StatsCard title="Callbacks" value={formatNumber(kpi.callbacks)} icon={PhoneCall} color="amber" trend={-5} />
-        <StatsCard title="DNC" value={formatNumber(kpi.dnc)} icon={UserX} color="red" trend={2} />
+        <StatsCard title="Callbacks" value={formatNumber(kpi.callbacks)} icon={PhoneCall} color="amber" />
+        <StatsCard title="DNC" value={formatNumber(kpi.dnc)} icon={UserX} color="red" />
       </div>
 
-      {/* Chart 1: Bubble/Scatter word cloud */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-        <h3 className="text-slate-800 font-semibold text-sm mb-2">Disposition Word Cloud (weighted by count)</h3>
-        <p className="text-slate-400 text-xs mb-4">Bubble size represents volume</p>
-        <ResponsiveContainer width="100%" height={260}>
-          <ScatterChart>
-            <XAxis type="number" dataKey="x" hide />
-            <YAxis type="number" dataKey="y" hide />
-            <ZAxis type="number" dataKey="value" range={[600, 4000]} />
-            <Tooltip cursor={false} content={({ payload }) => {
-              if (!payload?.length) return null
-              const d = payload[0].payload as { name: string; value: number }
-              return (
-                <div className="bg-white border border-slate-200 rounded-lg px-3 py-2 shadow text-xs">
-                  <p className="font-semibold">{d.name}</p>
-                  <p className="text-slate-500">{formatNumber(d.value)} calls</p>
-                </div>
-              )
-            }} />
-            <Scatter data={bubbles}>
-              {bubbles.map((_, i) => <Cell key={i} fill={BUBBLE_COLORS[i % BUBBLE_COLORS.length]} fillOpacity={0.8} />)}
-            </Scatter>
-          </ScatterChart>
-        </ResponsiveContainer>
-        {/* Legend */}
-        <div className="flex flex-wrap gap-2 mt-2">
-          {bubbles.map((b, i) => (
-            <div key={b.name} className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full" style={{ background: BUBBLE_COLORS[i % BUBBLE_COLORS.length] }} />
-              <span className="text-xs text-slate-600">{b.name} ({formatNumber(b.value)})</span>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Chart 2 + 3 side by side */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Inbound top categories */}
+      {/* Top dispositions by volume */}
+      {chartData.length > 0 && (
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-          <h3 className="text-slate-800 font-semibold text-sm mb-4">Inbound Top Query Categories</h3>
-          <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={inboundCategories} layout="vertical">
+          <h3 className="text-slate-800 font-semibold text-sm mb-4">
+            Top Dispositions by Volume
+          </h3>
+          <ResponsiveContainer width="100%" height={Math.max(220, chartData.length * 36)}>
+            <BarChart data={chartData} layout="vertical" margin={{ left: 8, right: 24 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" horizontal={false} />
               <XAxis type="number" tick={{ fontSize: 11, fill: '#94a3b8' }} />
-              <YAxis dataKey="name" type="category" width={80} tick={{ fontSize: 11, fill: '#64748b' }} />
-              <Tooltip contentStyle={{ borderRadius: 8, fontSize: 12 }} />
-              <Bar dataKey="count" name="Volume" fill="#8b5cf6" radius={[0, 3, 3, 0]} />
+              <YAxis
+                dataKey="category"
+                type="category"
+                width={200}
+                tick={{ fontSize: 11, fill: '#64748b' }}
+                interval={0}
+              />
+              <Tooltip
+                contentStyle={{ borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12 }}
+                formatter={(v: unknown) => [formatNumber(v as number), 'Total']}
+              />
+              <Bar dataKey="count" name="Total" fill="#8b5cf6" radius={[0, 3, 3, 0]} />
             </BarChart>
           </ResponsiveContainer>
         </div>
+      )}
 
-        {/* Retailer inbound/outbound */}
+      {/* Channel breakdown per disposition */}
+      {chartData.length > 0 && (
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-          <h3 className="text-slate-800 font-semibold text-sm mb-4">Retailer Inbound / Outbound</h3>
-          <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={retailerInbound}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" />
-              <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#94a3b8' }} />
-              <YAxis tick={{ fontSize: 11, fill: '#94a3b8' }} />
-              <Tooltip contentStyle={{ borderRadius: 8, fontSize: 12 }} />
+          <h3 className="text-slate-800 font-semibold text-sm mb-4">
+            Channel Breakdown by Disposition (Top 12)
+          </h3>
+          <ResponsiveContainer width="100%" height={Math.max(220, chartData.length * 36)}>
+            <BarChart data={chartData} layout="vertical" margin={{ left: 8, right: 24 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" horizontal={false} />
+              <XAxis type="number" tick={{ fontSize: 11, fill: '#94a3b8' }} />
+              <YAxis
+                dataKey="category"
+                type="category"
+                width={200}
+                tick={{ fontSize: 11, fill: '#64748b' }}
+                interval={0}
+              />
+              <Tooltip
+                contentStyle={{ borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12 }}
+                formatter={(v: unknown, name: string) => [formatNumber(v as number), name]}
+              />
               <Legend wrapperStyle={{ fontSize: 12 }} />
-              <Bar dataKey="inbound" name="Inbound" fill="#3b82f6" radius={[2, 2, 0, 0]} />
-              <Bar dataKey="outbound" name="Outbound" fill="#f59e0b" radius={[2, 2, 0, 0]} />
+              {Object.entries(CHANNEL_COLORS).map(([key, color]) => (
+                <Bar
+                  key={key}
+                  dataKey={key}
+                  name={key.charAt(0).toUpperCase() + key.slice(1)}
+                  stackId="a"
+                  fill={color}
+                />
+              ))}
             </BarChart>
           </ResponsiveContainer>
         </div>
-      </div>
+      )}
 
-      {/* Disposition by day matrix */}
+      {/* Full dispositions table */}
       <div>
-        <h3 className="text-slate-800 font-semibold text-sm mb-3">Disposition-by-Day Breakdown</h3>
+        <h3 className="text-slate-800 font-semibold text-sm mb-3">
+          All Dispositions ({dispositions.length})
+        </h3>
         <DataTable
-          data={dayMatrix as unknown as Record<string, unknown>[]}
-          columns={matrixColumns as Column<Record<string, unknown>>[]}
+          data={dispositions as unknown as Record<string, unknown>[]}
+          columns={dispositionColumns as Column<Record<string, unknown>>[]}
           filename="dispositions"
-          searchable={false}
-          pageSize={10}
         />
       </div>
+    </div>
+  )
+}
+
+function Header({
+  dateRange,
+  onDateChange,
+}: {
+  dateRange: DateRangeOption
+  onDateChange: (v: DateRangeOption) => void
+}) {
+  return (
+    <div className="flex items-center justify-between">
+      <div>
+        <h2 className="text-slate-900 font-semibold text-lg">Dispositions</h2>
+        <p className="text-slate-500 text-sm">Outcome categorisation and call disposition analytics</p>
+      </div>
+      <DateRangePicker value={dateRange} onChange={onDateChange} />
     </div>
   )
 }
@@ -152,9 +281,13 @@ function LoadingState() {
   return (
     <div className="space-y-6 animate-pulse">
       <div className="grid grid-cols-4 gap-4">
-        {Array.from({ length: 4 }).map((_, i) => <div key={i} className="h-24 bg-slate-200 rounded-xl" />)}
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="h-24 bg-slate-200 rounded-xl" />
+        ))}
       </div>
       <div className="h-72 bg-slate-200 rounded-xl" />
+      <div className="h-72 bg-slate-200 rounded-xl" />
+      <div className="h-64 bg-slate-200 rounded-xl" />
     </div>
   )
 }

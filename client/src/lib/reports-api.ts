@@ -577,6 +577,200 @@ export function transformQueuePerformanceHistory(
   }
 }
 
+// ─── Interval Reports Transforms ─────────────────────────────────────────────
+
+/**
+ * Transform a single queue-performance snapshot into hourly interval buckets.
+ * Groups the 15-minute breakdown slots into 60-minute buckets.
+ * SLA and avg times are volume-weighted within each bucket.
+ */
+export function transformQueuePerformanceToIntervals(
+  snapshot: ReportSnapshot,
+): IntervalReportsData {
+  const payload = snapshot.payload as QueuePerformancePayload
+  const kpi = payload.report?.kpi
+  const breakdown = payload.report?.breakdown ?? []
+
+  // Group 15-min slots into hourly buckets keyed by "HH:00"
+  const bucketMap = new Map<string, {
+    offered: number
+    answered: number
+    abandoned: number
+    slaWeightedSum: number
+    slaWeight: number
+    waitWeightedSum: number
+    waitWeight: number
+    handleWeightedSum: number
+    handleWeight: number
+  }>()
+
+  for (const slot of breakdown) {
+    if (!slot.histogram_by_minutes) continue
+    const hour = slot.histogram_by_minutes.split(':')[0]!.padStart(2, '0')
+    const key = `${hour}:00`
+
+    const existing = bucketMap.get(key) ?? {
+      offered: 0, answered: 0, abandoned: 0,
+      slaWeightedSum: 0, slaWeight: 0,
+      waitWeightedSum: 0, waitWeight: 0,
+      handleWeightedSum: 0, handleWeight: 0,
+    }
+
+    existing.offered += slot.total
+    existing.answered += slot.answered
+    existing.abandoned += slot.abandoned
+
+    if (slot.sla_percentage !== null && slot.total > 0) {
+      existing.slaWeightedSum += slot.sla_percentage * slot.total
+      existing.slaWeight += slot.total
+    }
+    if (slot.avg_queue_seconds !== null && slot.total > 0) {
+      existing.waitWeightedSum += slot.avg_queue_seconds * slot.total
+      existing.waitWeight += slot.total
+    }
+    if (slot.avg_handle_time !== null && slot.answered > 0) {
+      existing.handleWeightedSum += slot.avg_handle_time * slot.answered
+      existing.handleWeight += slot.answered
+    }
+
+    bucketMap.set(key, existing)
+  }
+
+  const buckets: IntervalBucketRow[] = Array.from(bucketMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([time, b]) => ({
+      time,
+      offered: b.offered,
+      answered: b.answered,
+      abandoned: b.abandoned,
+      sla: b.slaWeight > 0 ? parseFloat((b.slaWeightedSum / b.slaWeight).toFixed(1)) : 0,
+      avgWait: formatDuration(b.waitWeight > 0 ? b.waitWeightedSum / b.waitWeight : 0),
+      avgHandle: formatDuration(b.handleWeight > 0 ? b.handleWeightedSum / b.handleWeight : 0),
+    }))
+
+  const totalOffered = kpi?.total ?? 0
+  const totalAnswered = kpi?.answered ?? 0
+  const answerRate = totalOffered > 0
+    ? parseFloat(((totalAnswered / totalOffered) * 100).toFixed(1))
+    : 0
+  const avgSla = calcWeightedSla(breakdown)
+
+  return {
+    buckets,
+    viewMode: 'hourly',
+    kpi: {
+      offered: totalOffered,
+      answered: totalAnswered,
+      answerRate,
+      sla: parseFloat(avgSla.toFixed(1)),
+      aht: Math.round(kpi?.avg_handle_time ?? 0),
+    },
+    meta: {
+      snapshotId: snapshot.id,
+      periodStart: snapshot.periodStart,
+      periodEnd: snapshot.periodEnd,
+      fetchedAt: new Date().toISOString(),
+    },
+  }
+}
+
+/**
+ * Aggregate multiple queue-performance snapshots into daily interval buckets.
+ * Each snapshot becomes one row keyed by its period date.
+ * Used for last_7_days / last_30_days views where per-hour data would be meaningless.
+ */
+export function transformQueuePerformanceHistoryToIntervals(
+  snapshots: ReportSnapshot[],
+): IntervalReportsData {
+  if (snapshots.length === 0) throw new Error('No snapshots available')
+
+  const sorted = [...snapshots].sort(
+    (a, b) => new Date(a.periodStart).getTime() - new Date(b.periodStart).getTime(),
+  )
+
+  const buckets: IntervalBucketRow[] = sorted.map(snapshot => {
+    const payload = snapshot.payload as QueuePerformancePayload
+    const k = payload.report?.kpi
+    const breakdown = payload.report?.breakdown ?? []
+
+    const offered = k?.total ?? 0
+    const answered = k?.answered ?? 0
+    const abandoned = k?.abandoned ?? 0
+    const sla = parseFloat(calcWeightedSla(breakdown).toFixed(1))
+    const avgQueueSec = k?.avg_queue_seconds ?? 0
+    const avgHandleSec = k?.avg_handle_time ?? 0
+
+    return {
+      time: shortDate(snapshot.periodStart),
+      offered,
+      answered,
+      abandoned,
+      sla,
+      avgWait: formatDuration(avgQueueSec),
+      avgHandle: formatDuration(avgHandleSec),
+    }
+  })
+
+  // Aggregate KPIs across all snapshots
+  const totalOffered = buckets.reduce((s, b) => s + b.offered, 0)
+  const totalAnswered = buckets.reduce((s, b) => s + b.answered, 0)
+  const answerRate = totalOffered > 0
+    ? parseFloat(((totalAnswered / totalOffered) * 100).toFixed(1))
+    : 0
+
+  // Weighted SLA across all days
+  let slaWeightedSum = 0
+  let slaWeight = 0
+  for (const snapshot of sorted) {
+    const payload = snapshot.payload as QueuePerformancePayload
+    const breakdown = payload.report?.breakdown ?? []
+    const k = payload.report?.kpi
+    const dayOffered = k?.total ?? 0
+    const daySla = calcWeightedSla(breakdown)
+    if (dayOffered > 0) {
+      slaWeightedSum += daySla * dayOffered
+      slaWeight += dayOffered
+    }
+  }
+  const overallSla = slaWeight > 0 ? parseFloat((slaWeightedSum / slaWeight).toFixed(1)) : 0
+
+  // AHT: average of per-day avg_handle_time weighted by answered calls
+  let ahtWeightedSum = 0
+  let ahtWeight = 0
+  for (const snapshot of sorted) {
+    const payload = snapshot.payload as QueuePerformancePayload
+    const k = payload.report?.kpi
+    const dayAnswered = k?.answered ?? 0
+    const dayAht = k?.avg_handle_time ?? 0
+    if (dayAnswered > 0 && dayAht > 0) {
+      ahtWeightedSum += dayAht * dayAnswered
+      ahtWeight += dayAnswered
+    }
+  }
+  const overallAht = ahtWeight > 0 ? Math.round(ahtWeightedSum / ahtWeight) : 0
+
+  const firstSnapshot = sorted[0]!
+  const lastSnapshot = sorted[sorted.length - 1]!
+
+  return {
+    buckets,
+    viewMode: 'daily',
+    kpi: {
+      offered: totalOffered,
+      answered: totalAnswered,
+      answerRate,
+      sla: overallSla,
+      aht: overallAht,
+    },
+    meta: {
+      snapshotId: lastSnapshot.id,
+      periodStart: firstSnapshot.periodStart,
+      periodEnd: lastSnapshot.periodEnd,
+      fetchedAt: new Date().toISOString(),
+    },
+  }
+}
+
 // ─── Agent Performance Transforms ────────────────────────────────────────────
 
 /**
@@ -777,6 +971,74 @@ export function transformSummaryProductivityHistory(
   }
 }
 
+// ─── Dispositions Transforms ──────────────────────────────────────────────────
+
+/**
+ * Extract full per-disposition detail from a summary-productivity snapshot.
+ * Richer than transformSummaryProductivityPayload — includes all channel counts,
+ * callbacks, DNC, and unique contacts.
+ */
+export function transformDispositionsPayload(snapshot: ReportSnapshot): DispositionsData {
+  const payload = snapshot.payload as SummaryProductivityPayload
+  const dispositions = payload.report?.dispositions ?? []
+
+  const rows: DispositionRow[] = dispositions
+    .filter(d => d.count > 0)
+    .map(d => ({
+      category: d.name,
+      count: d.count,
+      calls: d.count_calls,
+      emails: d.count_email,
+      chats: d.count_chat,
+      sms: d.count_sms,
+      whatsapp: d.count_whatsapp,
+      social: d.count_social,
+      callbacks: d.count_callback,
+      uniqueContacts: d.unique_contacts,
+      avgHandleTime: formatDuration(Math.round(d.avg_handle_time)),
+    }))
+    .sort((a, b) => b.count - a.count)
+
+  const total = rows.reduce((s, r) => s + r.count, 0)
+  const topCategory = rows[0]?.category ?? '—'
+  const callbacks = rows.reduce((s, r) => s + r.callbacks, 0)
+  const dnc = dispositions.filter(d => d.dnc && d.count > 0).reduce((s, d) => s + d.count, 0)
+
+  return {
+    dispositions: rows,
+    kpi: { total, topCategory, callbacks, dnc },
+    meta: {
+      snapshotId: snapshot.id,
+      periodStart: snapshot.periodStart,
+      periodEnd: snapshot.periodEnd,
+      fetchedAt: new Date().toISOString(),
+    },
+  }
+}
+
+/**
+ * For history, use the most recent snapshot.
+ * Summary-productivity dispositions are cumulative for the period.
+ */
+export function transformDispositionsHistory(snapshots: ReportSnapshot[]): DispositionsData {
+  if (snapshots.length === 0) throw new Error('No snapshots available')
+
+  const sorted = [...snapshots].sort(
+    (a, b) => new Date(b.periodEnd).getTime() - new Date(a.periodEnd).getTime(),
+  )
+
+  const latest = transformDispositionsPayload(sorted[0]!)
+
+  return {
+    ...latest,
+    meta: {
+      ...latest.meta,
+      periodStart: sorted[sorted.length - 1]!.periodStart,
+      periodEnd: sorted[0]!.periodEnd,
+    },
+  }
+}
+
 // ─── Conversation History API ──────────────────────────────────────────────
 
 export async function fetchConversationHistoryLatest(
@@ -967,6 +1229,500 @@ export function transformConversationHistoryHistory(
       periodStart: firstSnapshot.periodStart,
       periodEnd: latestSnapshot.periodEnd,
       fetchedAt: new Date().toISOString(),
+    },
+  }
+}
+
+// ─── Dispositions Types ───────────────────────────────────────────────────────
+
+export interface DispositionRow {
+  category: string
+  count: number
+  calls: number
+  emails: number
+  chats: number
+  sms: number
+  whatsapp: number
+  social: number
+  callbacks: number
+  uniqueContacts: number
+  avgHandleTime: string   // formatted "m:ss"
+  [key: string]: string | number
+}
+
+export interface DispositionsData {
+  dispositions: DispositionRow[]
+  kpi: {
+    total: number
+    topCategory: string
+    callbacks: number
+    dnc: number
+  }
+  meta: {
+    snapshotId: string
+    periodStart: string
+    periodEnd: string
+    fetchedAt: string
+  }
+}
+
+// ─── Interval Reports Types ──────────────────────────────────────────────────
+
+export interface IntervalBucketRow {
+  time: string         // "06:00" for hourly view, "Mon Apr 7" for daily view
+  offered: number
+  answered: number
+  abandoned: number
+  sla: number          // 0-100
+  avgWait: string      // formatted duration
+  avgHandle: string    // formatted duration
+  [key: string]: string | number
+}
+
+export interface IntervalReportsData {
+  buckets: IntervalBucketRow[]
+  viewMode: 'hourly' | 'daily'
+  kpi: {
+    offered: number
+    answered: number
+    answerRate: number
+    sla: number        // 0-100
+    aht: number        // seconds, for formatDuration in the page
+  }
+  meta: {
+    snapshotId: string
+    periodStart: string
+    periodEnd: string
+    fetchedAt: string
+  }
+}
+
+// ─── Response Times Types ─────────────────────────────────────────────────────
+
+/**
+ * QContact response_times payload shape.
+ * Stored in DB as: { report: <qcontact_response> }
+ * All avg_* values are in seconds.
+ */
+export interface ResponseTimesPayload {
+  report: {
+    departments: Array<{
+      department_id: number
+      department_name: string
+      avg_chats: number
+      avg_emails: number
+      avg_whatsapp: number | null
+      avg_sms: number
+      avg_socials: number
+      avg_wait_for_agent_chats: number
+      avg_wait_for_agent_emails: number
+      avg_wait_for_agent_whatsapp: number | null
+      avg_wait_for_agent_sms: number
+      avg_wait_for_agent_socials: number
+      avg_business_chats: number
+      avg_business_emails: number
+      avg_business_whatsapp: number | null
+      avg_business_sms: number
+      avg_business_socials: number
+      avg_business_wait_for_agent_chats: number
+      avg_business_wait_for_agent_emails: number
+      avg_business_wait_for_agent_whatsapp: number | null
+      avg_business_wait_for_agent_sms: number
+      avg_business_wait_for_agent_socials: number
+    }>
+    counts: {
+      avg_time_to_reply: number           // seconds
+      avg_business_time_to_reply: number
+      avg_wait_for_agent: number          // seconds
+      avg_business_wait_for_agent: number
+      avg_wait_for_customer: number       // seconds
+      avg_business_wait_for_customer: number
+      total_wait_for_customer: number
+      total_business_wait_for_customer: number
+    }
+  }
+}
+
+export interface ResponseTimeDeptRow {
+  department: string
+  chats: string       // formatted duration or "—"
+  emails: string
+  whatsapp: string
+  sms: string
+  social: string
+  waitForAgent: string
+  // raw seconds for sorting / charting
+  chatsRaw: number
+  waitForAgentRaw: number
+  [key: string]: string | number
+}
+
+export interface ResponseTimesData {
+  departments: ResponseTimeDeptRow[]
+  kpi: {
+    avgReplyTime: string      // formatted — overall avg across all channels
+    avgWaitForAgent: string   // formatted
+    avgWaitForCustomer: string
+    activeDepts: number       // departments with at least one non-zero channel avg
+  }
+  meta: {
+    snapshotId: string
+    periodStart: string
+    periodEnd: string
+    fetchedAt: string
+  }
+}
+
+// ─── Case Summary Types ───────────────────────────────────────────────────────
+
+/**
+ * Actual QContact case_summary payload shape (verified from live data).
+ * breakdown is per-category (grouped_by), NOT per-day — no histogram_date.
+ * avg_resolution: seconds | avg_first_response: hours (small decimal)
+ */
+export interface CaseSummaryPayload {
+  report: {
+    summary: {
+      count: number
+      count_closed: number
+      count_solved: number
+      count_one_touch: number
+      avg_resolution: number | null       // seconds
+      avg_first_response: number | null   // hours (e.g. 0.035 = ~2 min)
+      avg_final_solved: number | null
+      avg_first_solved: number | null
+    }
+    breakdown: Array<{
+      grouped_by: string                  // human-readable category name
+      count: number
+      count_closed: number
+      count_solved: number
+      count_one_touch: number
+      avg_resolution: number | null       // seconds
+      avg_first_response: number | null   // hours
+      statuses: Record<string, number>    // e.g. { "Open": 382, "Closed": 194 }
+      raw: {
+        key: string
+        [key: string]: unknown
+      }
+    }>
+    sla_policy_breakdown: unknown[]
+  }
+}
+
+export interface CaseCategoryRow {
+  category: string
+  total: number
+  open: number
+  closed: number
+  other: number                  // In Progress + Pending + anything else
+  avgResolutionDays: string      // formatted "X.X days" or "—"
+  [key: string]: string | number // index signature for DataTable
+}
+
+export interface CaseStatusSlice {
+  status: string
+  count: number
+}
+
+export interface CaseSummaryData {
+  categories: CaseCategoryRow[]
+  statusDist: CaseStatusSlice[]  // aggregated across all categories
+  kpi: {
+    total: number
+    closed: number
+    solved: number
+    open: number
+    oneTouch: number
+    avgResolutionDays: number    // converted from seconds
+    avgFirstResponseMin: number  // converted from hours → minutes for display
+  }
+  meta: {
+    snapshotId: string
+    periodStart: string
+    periodEnd: string
+    fetchedAt: string
+  }
+}
+
+// ─── Case Summary API Functions ───────────────────────────────────────────────
+
+export async function fetchCaseSummaryLatest(
+  getToken: GetToken,
+  tenantSlug?: string,
+): Promise<{ report: ReportSnapshot }> {
+  const qs = tenantSlug ? `?tenantSlug=${encodeURIComponent(tenantSlug)}` : ''
+  return authJsonRequest(getToken, `/api/reports/case-summary/latest${qs}`)
+}
+
+export async function fetchCaseSummaryHistory(
+  getToken: GetToken,
+  opts: { tenantSlug?: string; from?: string; to?: string; limit?: number } = {},
+): Promise<{ reports: ReportSnapshot[] }> {
+  const params = new URLSearchParams()
+  params.set('reportTypeKey', 'case-summary')
+  if (opts.tenantSlug) params.set('tenantSlug', opts.tenantSlug)
+  if (opts.from) params.set('from', opts.from)
+  if (opts.to) params.set('to', opts.to)
+  if (opts.limit) params.set('limit', String(opts.limit))
+  return authJsonRequest(getToken, `/api/reports/?${params.toString()}`)
+}
+
+// ─── Case Summary Transforms ──────────────────────────────────────────────────
+
+function secondsToDays(seconds: number | null): number {
+  if (!seconds) return 0
+  return parseFloat((seconds / 86400).toFixed(1))
+}
+
+function hoursToMinutes(hours: number | null): number {
+  if (!hours) return 0
+  return Math.round(hours * 60)
+}
+
+function fmtDays(seconds: number | null): string {
+  if (!seconds) return '—'
+  const days = seconds / 86400
+  if (days < 1) {
+    const hrs = seconds / 3600
+    return hrs < 1 ? `${Math.round(seconds / 60)}m` : `${hrs.toFixed(1)}h`
+  }
+  return `${days.toFixed(1)}d`
+}
+
+/**
+ * Transform a single case-summary snapshot into dashboard format.
+ * Breakdown is per category (grouped_by), not per day.
+ */
+export function transformCaseSummaryPayload(snapshot: ReportSnapshot): CaseSummaryData {
+  const payload = snapshot.payload as CaseSummaryPayload
+  const summary = payload.report?.summary
+  const breakdown = payload.report?.breakdown ?? []
+
+  // Aggregate status counts across all categories
+  const statusMap = new Map<string, number>()
+  for (const cat of breakdown) {
+    for (const [status, count] of Object.entries(cat.statuses ?? {})) {
+      statusMap.set(status, (statusMap.get(status) ?? 0) + count)
+    }
+  }
+
+  const statusDist: CaseStatusSlice[] = Array.from(statusMap.entries())
+    .map(([status, count]) => ({ status, count }))
+    .sort((a, b) => b.count - a.count)
+
+  // Derive open count from statuses (anything not Closed/Solved)
+  const openCount = statusMap.get('Open') ?? 0
+
+  // Per-category rows sorted by total desc
+  const categories: CaseCategoryRow[] = breakdown
+    .filter(cat => cat.grouped_by && cat.grouped_by.toLowerCase() !== 'none')
+    .map(cat => {
+      const closedCount = cat.statuses?.['Closed'] ?? cat.count_closed
+      const openCatCount = cat.statuses?.['Open'] ?? 0
+      const other = cat.count - closedCount - openCatCount
+
+      return {
+        category: cat.grouped_by,
+        total: cat.count,
+        open: openCatCount,
+        closed: closedCount,
+        other: Math.max(0, other),
+        avgResolutionDays: fmtDays(cat.avg_resolution),
+      }
+    })
+    .sort((a, b) => b.total - a.total)
+
+  return {
+    categories,
+    statusDist,
+    kpi: {
+      total: summary?.count ?? 0,
+      closed: summary?.count_closed ?? 0,
+      solved: summary?.count_solved ?? 0,
+      open: openCount,
+      oneTouch: summary?.count_one_touch ?? 0,
+      avgResolutionDays: secondsToDays(summary?.avg_resolution ?? null),
+      avgFirstResponseMin: hoursToMinutes(summary?.avg_first_response ?? null),
+    },
+    meta: {
+      snapshotId: snapshot.id,
+      periodStart: snapshot.periodStart,
+      periodEnd: snapshot.periodEnd,
+      fetchedAt: new Date().toISOString(),
+    },
+  }
+}
+
+/**
+ * For history (multiple snapshots), prefer snapshots that have actual data.
+ * Daily syncs often return count=0 for case-summary (cases accumulate over wide ranges).
+ *
+ * When a requested [from, to] window is provided, prefer the snapshot whose period
+ * most closely aligns with it: a snapshot that was specifically synced for that range
+ * will have periodStart >= from, so we sort by how close periodStart is to from.
+ * Among equally close candidates, prefer the one with the latest periodEnd.
+ * Falls back to all snapshots if none have data.
+ */
+export function transformCaseSummaryHistory(
+  snapshots: ReportSnapshot[],
+  requestedFrom?: Date,
+  requestedTo?: Date,
+): CaseSummaryData {
+  if (snapshots.length === 0) throw new Error('No snapshots available')
+
+  // Prefer snapshots that actually contain case data
+  const withData = snapshots.filter(s => {
+    const p = s.payload as CaseSummaryPayload
+    return (p.report?.summary?.count ?? 0) > 0
+  })
+
+  const candidates = withData.length > 0 ? withData : snapshots
+
+  let best: ReportSnapshot
+
+  if (requestedFrom && requestedTo) {
+    const fromMs = requestedFrom.getTime()
+    // Score: prefer snapshot whose periodStart is closest to (but not before) requestedFrom.
+    // Secondary: prefer latest periodEnd for widest coverage.
+    best = [...candidates].sort((a, b) => {
+      const aStart = new Date(a.periodStart).getTime()
+      const bStart = new Date(b.periodStart).getTime()
+      const aEnd = new Date(a.periodEnd).getTime()
+      const bEnd = new Date(b.periodEnd).getTime()
+      // Distance of periodStart from the requested from — lower is better
+      const aDist = Math.abs(aStart - fromMs)
+      const bDist = Math.abs(bStart - fromMs)
+      if (aDist !== bDist) return aDist - bDist
+      // Tie-break: wider period (later periodEnd) wins
+      return bEnd - aEnd
+    })[0]!
+  } else {
+    // No range preference — pick latest periodEnd
+    best = [...candidates].sort(
+      (a, b) => new Date(b.periodEnd).getTime() - new Date(a.periodEnd).getTime(),
+    )[0]!
+  }
+
+  const result = transformCaseSummaryPayload(best)
+
+  return {
+    ...result,
+    meta: {
+      ...result.meta,
+      periodStart: best.periodStart,
+      periodEnd: best.periodEnd,
+    },
+  }
+}
+
+// ─── Response Times API Functions ─────────────────────────────────────────────
+
+export async function fetchResponseTimesLatest(
+  getToken: GetToken,
+  tenantSlug?: string,
+): Promise<{ report: ReportSnapshot }> {
+  const qs = tenantSlug ? `?tenantSlug=${encodeURIComponent(tenantSlug)}` : ''
+  return authJsonRequest(getToken, `/api/reports/response-times/latest${qs}`)
+}
+
+export async function fetchResponseTimesHistory(
+  getToken: GetToken,
+  opts: { tenantSlug?: string; from?: string; to?: string; limit?: number } = {},
+): Promise<{ reports: ReportSnapshot[] }> {
+  const params = new URLSearchParams()
+  params.set('reportTypeKey', 'response-times')
+  if (opts.tenantSlug) params.set('tenantSlug', opts.tenantSlug)
+  if (opts.from) params.set('from', opts.from)
+  if (opts.to) params.set('to', opts.to)
+  if (opts.limit) params.set('limit', String(opts.limit))
+  return authJsonRequest(getToken, `/api/reports/?${params.toString()}`)
+}
+
+// ─── Response Times Transforms ────────────────────────────────────────────────
+
+function fmtSeconds(seconds: number | null | undefined): string {
+  if (!seconds || seconds <= 0) return '—'
+  const s = Math.round(seconds)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  return rem > 0 ? `${m}m ${rem}s` : `${m}m`
+}
+
+/**
+ * Transform a single response-times snapshot into dashboard format.
+ * Payload shape: { report: { departments: [...], counts: {...} } }
+ * All avg_* values are in seconds.
+ */
+export function transformResponseTimesPayload(snapshot: ReportSnapshot): ResponseTimesData {
+  const payload = snapshot.payload as ResponseTimesPayload
+  const departments = payload.report?.departments ?? []
+  const counts = payload.report?.counts
+
+  const deptRows: ResponseTimeDeptRow[] = departments
+    .map(d => {
+      const chatsRaw = d.avg_chats ?? 0
+      const waitForAgentRaw = d.avg_wait_for_agent_chats ?? 0
+
+      return {
+        department: d.department_name,
+        chats: fmtSeconds(d.avg_chats),
+        emails: fmtSeconds(d.avg_emails),
+        whatsapp: fmtSeconds(d.avg_whatsapp),
+        sms: fmtSeconds(d.avg_sms),
+        social: fmtSeconds(d.avg_socials),
+        waitForAgent: fmtSeconds(d.avg_wait_for_agent_chats),
+        chatsRaw,
+        waitForAgentRaw,
+      }
+    })
+    .sort((a, b) => b.chatsRaw - a.chatsRaw)
+
+  const activeDepts = departments.filter(d =>
+    (d.avg_chats ?? 0) > 0 ||
+    (d.avg_emails ?? 0) > 0 ||
+    (d.avg_whatsapp ?? 0) > 0 ||
+    (d.avg_sms ?? 0) > 0 ||
+    (d.avg_socials ?? 0) > 0,
+  ).length
+
+  return {
+    departments: deptRows,
+    kpi: {
+      avgReplyTime: fmtSeconds(counts?.avg_time_to_reply),
+      avgWaitForAgent: fmtSeconds(counts?.avg_wait_for_agent),
+      avgWaitForCustomer: fmtSeconds(counts?.avg_wait_for_customer),
+      activeDepts,
+    },
+    meta: {
+      snapshotId: snapshot.id,
+      periodStart: snapshot.periodStart,
+      periodEnd: snapshot.periodEnd,
+      fetchedAt: new Date().toISOString(),
+    },
+  }
+}
+
+/**
+ * For history, use the most recent snapshot.
+ * Response times is a range aggregate — the latest snapshot covers the widest period.
+ */
+export function transformResponseTimesHistory(snapshots: ReportSnapshot[]): ResponseTimesData {
+  if (snapshots.length === 0) throw new Error('No snapshots available')
+
+  const sorted = [...snapshots].sort(
+    (a, b) => new Date(b.periodEnd).getTime() - new Date(a.periodEnd).getTime(),
+  )
+
+  const latest = transformResponseTimesPayload(sorted[0]!)
+
+  return {
+    ...latest,
+    meta: {
+      ...latest.meta,
+      periodStart: sorted[sorted.length - 1]!.periodStart,
+      periodEnd: sorted[0]!.periodEnd,
     },
   }
 }
