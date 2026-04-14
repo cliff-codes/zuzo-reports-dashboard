@@ -216,8 +216,8 @@ export default function IntervalReports() {
           {intervalLabel} ({buckets.length})
         </h3>
         <DataTable
-          data={buckets as unknown as Record<string, unknown>[]}
-          columns={intervalColumns as Column<Record<string, unknown>>[]}
+          data={buckets}
+          columns={intervalColumns}
           filename="interval-reports"
           searchable={false}
         />

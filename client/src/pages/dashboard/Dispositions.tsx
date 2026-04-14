@@ -250,8 +250,8 @@ export default function Dispositions() {
           All Dispositions ({dispositions.length})
         </h3>
         <DataTable
-          data={dispositions as unknown as Record<string, unknown>[]}
-          columns={dispositionColumns as Column<Record<string, unknown>>[]}
+          data={dispositions}
+          columns={dispositionColumns}
           filename="dispositions"
         />
       </div>

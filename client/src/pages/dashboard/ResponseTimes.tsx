@@ -172,8 +172,8 @@ export default function ResponseTimes() {
           Department Breakdown ({departments.length})
         </h3>
         <DataTable
-          data={departments as unknown as Record<string, unknown>[]}
-          columns={deptColumns as Column<Record<string, unknown>>[]}
+          data={departments}
+          columns={deptColumns}
           filename="response-times"
         />
       </div>
